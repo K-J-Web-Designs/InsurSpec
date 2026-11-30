@@ -23,6 +23,7 @@ from .core.executor import ImplementExecutor
 from .core.feature_registry import FeatureRegistry
 from .core.legacy_analyzer import LegacyRepoAnalyzer
 from .core.reviewer import DiffReviewer
+from .core.telemetry import TelemetryTracer
 from .llm.switchboard import LLMSwitchboard
 from .mcp_server import InsurSpecMCPServer
 from .skills.manager import SkillsManager, ConstitutionalViolationError
@@ -200,6 +201,12 @@ COPILOT_PROMPTS: tuple[tuple[str, str, str, str], ...] = (
         "Run final Constitution Gate and sign COMPLIANCE_RECEIPT.json",
         "[optional --feature <slug>]",
         "Run `{cli} verify` (or use MCP tool `insur_spec_verify`) to audit compliance and sign `COMPLIANCE_RECEIPT.json`.",
+    ),
+    (
+        "insur-trace",
+        "Inspect workflow & skill input/output telemetry traces",
+        "[optional --last 20 --json]",
+        "Run `{cli} trace` to inspect `.insur-spec/traces/spans.jsonl` showing Input -> Active Skills -> Output lineage.",
     ),
 )
 
@@ -428,28 +435,40 @@ def specify(
         prompt_parts.append(f"Existing System Context (do not break v1 contracts):\n{brownfield_ctx}")
     prompt_parts.append(f"Requirement: {directive}\n\nTemplate:\n{rendered_base}")
 
-    llm_output = _generate_text(
-        provider,
-        prompt="\n\n".join(prompt_parts),
-        system_instructions=_load_constitution_text(root),
-        stream=stream,
-    )
+    tracer = TelemetryTracer(root)
+    with tracer.span(
+        "workflow.specify",
+        {
+            "insur_spec.workflow": "specify",
+            "insur_spec.skills": [],
+            "insur_spec.input": TelemetryTracer.preview(directive),
+            "incremental": is_incremental,
+        },
+    ) as span_attrs:
+        llm_output = _generate_text(
+            provider,
+            prompt="\n\n".join(prompt_parts),
+            system_instructions=_load_constitution_text(root),
+            stream=stream,
+        )
 
-    spec_content = rendered_base if _is_mock_response(llm_output) else llm_output
+        spec_content = rendered_base if _is_mock_response(llm_output) else llm_output
 
-    if is_incremental:
-        record = registry.create_feature(directive, custom_slug=feature)
-        spec_file = root / record.spec_path
-        spec_file.write_text(spec_content, encoding="utf-8")
-        registry.append_to_master_spec(record)
-        fsm.state.active_feature = record.slug
-        fsm.state.features[record.slug] = record.model_dump()
-        display_target = f"{record.spec_path} (linked in root spec.md)"
-    else:
-        spec_file = root / "spec.md"
-        spec_file.write_text(spec_content, encoding="utf-8")
-        fsm.state.active_feature = None
-        display_target = "spec.md"
+        if is_incremental:
+            record = registry.create_feature(directive, custom_slug=feature)
+            spec_file = root / record.spec_path
+            spec_file.write_text(spec_content, encoding="utf-8")
+            registry.append_to_master_spec(record)
+            fsm.state.active_feature = record.slug
+            fsm.state.features[record.slug] = record.model_dump()
+            display_target = f"{record.spec_path} (linked in root spec.md)"
+        else:
+            spec_file = root / "spec.md"
+            spec_file.write_text(spec_content, encoding="utf-8")
+            fsm.state.active_feature = None
+            display_target = "spec.md"
+
+        span_attrs["insur_spec.output"] = f"wrote {display_target}"
 
     fsm.state.last_spec_path = str(spec_file)
     fsm.transition(LifecyclePhase.SPECIFIED, {"directive": directive, "feature": fsm.state.active_feature})
@@ -491,18 +510,31 @@ def plan(
     prompt_parts.append(f"Specification:\n{spec_text}\n\nTemplate:\n{rendered_base}")
 
     provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region, tier="frontier")
-    llm_output = _generate_text(
-        provider,
-        prompt="\n\n".join(prompt_parts),
-        system_instructions=_load_constitution_text(root),
-        stream=stream,
-    )
+    tracer = TelemetryTracer(root)
+    with tracer.span(
+        "workflow.plan",
+        {
+            "insur_spec.workflow": "plan",
+            "insur_spec.skills": [],
+            "insur_spec.input": TelemetryTracer.preview(spec_text or (active_slug or cfg.service_name)),
+            "model_tier": "frontier",
+        },
+    ) as span_attrs:
+        llm_output = _generate_text(
+            provider,
+            prompt="\n\n".join(prompt_parts),
+            system_instructions=_load_constitution_text(root),
+            stream=stream,
+        )
 
-    plan_file.parent.mkdir(parents=True, exist_ok=True)
-    plan_file.write_text(rendered_base if _is_mock_response(llm_output) else llm_output, encoding="utf-8")
+        plan_file.parent.mkdir(parents=True, exist_ok=True)
+        plan_file.write_text(rendered_base if _is_mock_response(llm_output) else llm_output, encoding="utf-8")
 
-    gatekeeper = ConstitutionGatekeeper(root)
-    report = gatekeeper.audit_plan(plan_file)
+        gatekeeper = ConstitutionGatekeeper(root)
+        report = gatekeeper.audit_plan(plan_file)
+        span_attrs["insur_spec.output"] = (
+            f"plan={plan_file.name}, compliant={report.is_compliant}, violations={len(report.violations)}"
+        )
 
     if not report.is_compliant:
         console.print("[bold red]✖ Constitution Check FAILED:[/bold red]")
@@ -547,15 +579,25 @@ def tasks(
     prompt_parts.append(f"Plan:\n{plan_text}\n\nTemplate:\n{rendered_base}")
 
     provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region)
-    llm_output = _generate_text(
-        provider,
-        prompt="\n\n".join(prompt_parts),
-        system_instructions=_load_constitution_text(root),
-        stream=stream,
-    )
+    tracer = TelemetryTracer(root)
+    with tracer.span(
+        "workflow.tasks",
+        {
+            "insur_spec.workflow": "tasks",
+            "insur_spec.skills": [],
+            "insur_spec.input": TelemetryTracer.preview(plan_text or (active_slug or cfg.service_name)),
+        },
+    ) as span_attrs:
+        llm_output = _generate_text(
+            provider,
+            prompt="\n\n".join(prompt_parts),
+            system_instructions=_load_constitution_text(root),
+            stream=stream,
+        )
 
-    tasks_file.parent.mkdir(parents=True, exist_ok=True)
-    tasks_file.write_text(rendered_base if _is_mock_response(llm_output) else llm_output, encoding="utf-8")
+        tasks_file.parent.mkdir(parents=True, exist_ok=True)
+        tasks_file.write_text(rendered_base if _is_mock_response(llm_output) else llm_output, encoding="utf-8")
+        span_attrs["insur_spec.output"] = f"wrote {tasks_file.relative_to(root).as_posix()}"
 
     fsm.state.last_tasks_path = str(tasks_file)
     _update_feature_phase(fsm, active_slug, LifecyclePhase.TASKS_READY.value)
@@ -612,7 +654,14 @@ def implement(
         verify_fn = lambda: ImplementExecutor.run_shell_check(cmd_parts, root, sandbox_mode=sandbox)
 
     console.print(f"[bold cyan]▶ Injected {len(skill_names)} domain skills into execution context.[/bold cyan]")
-    result = executor.run_loop(tasks_markdown=tasks_md, system_instructions=system_instructions, verify_fn=verify_fn, dry_run=dry_run)
+    result = executor.run_loop(
+        tasks_markdown=tasks_md,
+        system_instructions=system_instructions,
+        verify_fn=verify_fn,
+        dry_run=dry_run,
+        active_skills=skill_names,
+        workflow_name="implement",
+    )
 
     if not result.success:
         console.print(f"[bold red]✖ Implementation halted after {result.attempts} attempt(s):[/bold red] {result.message}")
@@ -671,7 +720,14 @@ def qa(
         verify_fn = lambda: ImplementExecutor.run_shell_check(cmd_parts, root, sandbox_mode=sandbox)
 
     console.print(f"[bold cyan]▶ Generating Essential Triad QA tests{f' for {active_slug}' if active_slug else ''}...[/bold cyan]")
-    result = executor.run_loop(tasks_markdown=qa_prompt, system_instructions=system_instructions, verify_fn=verify_fn, dry_run=dry_run)
+    result = executor.run_loop(
+        tasks_markdown=qa_prompt,
+        system_instructions=system_instructions,
+        verify_fn=verify_fn,
+        dry_run=dry_run,
+        active_skills=["test-triad-generator", "phi-pii-token-masker"],
+        workflow_name="qa",
+    )
 
     if not result.success:
         console.print(f"[bold red]✖ QA test generation halted after {result.attempts} attempt(s):[/bold red] {result.message}")
@@ -723,7 +779,13 @@ def _run_doc_synthesis(
     executor = ImplementExecutor(workspace_root=root, provider=provider)
 
     console.print(f"[bold cyan]▶ Running {task_label}{f' for {active_slug}' if active_slug else ''}...[/bold cyan]")
-    result = executor.run_loop(tasks_markdown=full_prompt, system_instructions=system_instructions, dry_run=dry_run)
+    result = executor.run_loop(
+        tasks_markdown=full_prompt,
+        system_instructions=system_instructions,
+        dry_run=dry_run,
+        active_skills=skills,
+        workflow_name=task_label.lower().replace(" ", "-"),
+    )
     if not result.success:
         console.print(f"[bold red]✖ {task_label} halted after {result.attempts} attempt(s):[/bold red] {result.message}")
         raise typer.Exit(code=1)
@@ -839,7 +901,14 @@ def quick(
         "- Include Essential Triad test coverage.\n"
     )
     console.print(f"[bold cyan]▶ Fast-track executing with {len(routed)} auto-routed skills...[/bold cyan]")
-    result = executor.run_loop(tasks_markdown=quick_tasks, system_instructions=system_instructions, verify_fn=verify_fn, dry_run=dry_run)
+    result = executor.run_loop(
+        tasks_markdown=quick_tasks,
+        system_instructions=system_instructions,
+        verify_fn=verify_fn,
+        dry_run=dry_run,
+        active_skills=routed,
+        workflow_name="quick",
+    )
     if not result.success:
         console.print(f"[bold red]✖ Fast-track halted:[/bold red] {result.message}")
         raise typer.Exit(code=1)
@@ -944,14 +1013,25 @@ def refactor_plan(
     )
 
     mgr = SkillsManager(root)
-    skills_ctx = SkillsLoader(mgr).assemble_skills_context(["backward-compat-api-guard", "expand-contract-db-migrator", "sonarqube-quality-gate-pass"])
+    refactor_skills = ["backward-compat-api-guard", "expand-contract-db-migrator", "sonarqube-quality-gate-pass"]
+    skills_ctx = SkillsLoader(mgr).assemble_skills_context(refactor_skills)
     provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region)
-    llm_output = _generate_text(provider, prompt=prompt, system_instructions=_load_constitution_text(root) + skills_ctx, stream=stream)
+    tracer = TelemetryTracer(root)
+    with tracer.span(
+        "workflow.refactor-plan",
+        {
+            "insur_spec.workflow": "refactor-plan",
+            "insur_spec.skills": refactor_skills,
+            "insur_spec.input": TelemetryTracer.preview(f"{refactor_goal} | {constraints}"),
+        },
+    ) as span_attrs:
+        llm_output = _generate_text(provider, prompt=prompt, system_instructions=_load_constitution_text(root) + skills_ctx, stream=stream)
 
-    plan_file = root / "plan.md"
-    plan_file.write_text(rendered_base if _is_mock_response(llm_output) else llm_output, encoding="utf-8")
+        plan_file = root / "plan.md"
+        plan_file.write_text(rendered_base if _is_mock_response(llm_output) else llm_output, encoding="utf-8")
 
-    audit = ConstitutionGatekeeper(root).audit_plan(plan_file)
+        audit = ConstitutionGatekeeper(root).audit_plan(plan_file)
+        span_attrs["insur_spec.output"] = f"plan.md, compliant={audit.is_compliant}, violations={len(audit.violations)}"
     if not audit.is_compliant:
         console.print("[bold red]✖ Refactor Plan FAILED Constitution Gate:[/bold red]")
         for v in audit.violations:
@@ -991,6 +1071,8 @@ def characterize(
         system_instructions=_load_constitution_text(root) + skills_ctx + "\n\n" + brownfield_ctx,
         verify_fn=verify_fn,
         dry_run=dry_run,
+        active_skills=["test-triad-generator", "contract-test-pact-author"],
+        workflow_name="characterize",
     )
     if not result.success:
         console.print(f"[bold red]✖ Characterization failed:[/bold red] {result.message}")
@@ -1094,6 +1176,8 @@ def incident_rca(
         tasks_markdown=prompt,
         system_instructions=_load_constitution_text(root) + skills_ctx + "\n\n" + brownfield_ctx,
         dry_run=dry_run,
+        active_skills=["phi-pii-token-masker", "dead-letter-circuit-breaker", "test-triad-generator", "adr-architectural-decision"],
+        workflow_name="incident-rca",
     )
     if not result.success:
         console.print(f"[bold red]✖ Incident RCA halted:[/bold red] {result.message}")
@@ -1302,6 +1386,54 @@ def feature_use(slug: str = typer.Argument(..., help="Feature slug to set as act
     fsm.state.active_feature = slug
     fsm.save()
     console.print(f"[bold green]✔ Active feature switched to:[/bold green] {slug}")
+
+
+@app.command()
+def trace(
+    last: int = typer.Option(20, "--last", "-n", help="Show the most recent N trace spans"),
+    as_json: bool = typer.Option(False, "--json", help="Emit raw JSONL spans for automated inspection"),
+):
+    """Displays workflow & skill Input -> Active Skills -> Output telemetry from .insur-spec/traces/spans.jsonl."""
+    root = find_workspace_root()
+    spans = TelemetryTracer(root).read_spans()
+    if last > 0:
+        spans = spans[-last:]
+
+    if as_json:
+        console.print(json.dumps(spans, indent=2))
+        return
+
+    if not spans:
+        console.print("[yellow]No telemetry spans recorded yet in .insur-spec/traces/spans.jsonl.[/yellow]")
+        return
+
+    table = Table(title="InsurSpec Workflow & Skill I/O Trace")
+    table.add_column("Timestamp", style="dim", no_wrap=True)
+    table.add_column("Span / Workflow", style="cyan", no_wrap=True)
+    table.add_column("Active Skills", style="magenta")
+    table.add_column("Input", style="white")
+    table.add_column("Output", style="green")
+    table.add_column("Status", style="bold")
+    table.add_column("ms", justify="right")
+
+    for s in spans:
+        attrs = s.get("attributes", {})
+        wf = attrs.get("insur_spec.workflow")
+        label = f"{s.get('name', '')} ({wf})" if wf else str(s.get("name", ""))
+        skills = ", ".join(attrs.get("insur_spec.skills", [])) or "-"
+        inp = str(attrs.get("insur_spec.input") or attrs.get("gen_ai.prompt.preview") or "-")[:70]
+        out = str(attrs.get("insur_spec.output") or attrs.get("gen_ai.completion.preview") or attrs.get("files_written") or "-")[:70]
+        table.add_row(
+            str(s.get("timestamp_utc", "")),
+            label,
+            skills,
+            inp,
+            out,
+            str(s.get("status", "")),
+            str(s.get("duration_ms", "")),
+        )
+
+    console.print(table)
 
 
 @app.command()
