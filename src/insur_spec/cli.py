@@ -490,7 +490,7 @@ def plan(
         prompt_parts.append(brownfield_ctx)
     prompt_parts.append(f"Specification:\n{spec_text}\n\nTemplate:\n{rendered_base}")
 
-    provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region)
+    provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region, tier="frontier")
     llm_output = _generate_text(
         provider,
         prompt="\n\n".join(prompt_parts),
@@ -574,6 +574,7 @@ def implement(
     feature: Optional[str] = typer.Option(None, "--feature", "-f", help="Target incremental feature slug"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview unified diffs without modifying files"),
     auto_skills: bool = typer.Option(True, "--auto-skills/--no-auto-skills", help="Auto-route relevant skills from spec.md"),
+    sandbox: str = typer.Option("host", "--sandbox", help="Execution sandbox: host, docker, bubblewrap"),
 ):
     """Synthesizes code for tasks using active domain skills and the 5-Strike Circuit Breaker."""
     root = find_workspace_root()
@@ -602,13 +603,13 @@ def implement(
 
     tasks_md = tasks_file.read_text(encoding="utf-8") if tasks_file.is_file() else "Implement core service."
 
-    provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region)
-    executor = ImplementExecutor(workspace_root=root, provider=provider)
+    provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region, tier="fast")
+    executor = ImplementExecutor(workspace_root=root, provider=provider, sandbox_mode=sandbox)
 
     verify_fn = None
     if verify_cmd:
         cmd_parts = verify_cmd.split()
-        verify_fn = lambda: ImplementExecutor.run_shell_check(cmd_parts, root)
+        verify_fn = lambda: ImplementExecutor.run_shell_check(cmd_parts, root, sandbox_mode=sandbox)
 
     console.print(f"[bold cyan]▶ Injected {len(skill_names)} domain skills into execution context.[/bold cyan]")
     result = executor.run_loop(tasks_markdown=tasks_md, system_instructions=system_instructions, verify_fn=verify_fn, dry_run=dry_run)
@@ -633,6 +634,7 @@ def qa(
     verify_cmd: Optional[str] = typer.Option(None, "--verify-cmd", help="Optional test runner command (e.g. 'pytest')"),
     feature: Optional[str] = typer.Option(None, "--feature", "-f", help="Target incremental feature slug"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview unified diffs without modifying files"),
+    sandbox: str = typer.Option("host", "--sandbox", help="Execution sandbox: host, docker, bubblewrap"),
 ):
     """Generates Essential Triad QA tests (Happy Path, Key Boundary, Expected Failure) for the active spec."""
     root = find_workspace_root()
@@ -660,13 +662,13 @@ def qa(
         f"## Tasks\n{tasks_text}\n"
     )
 
-    provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region)
-    executor = ImplementExecutor(workspace_root=root, provider=provider)
+    provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region, tier="fast")
+    executor = ImplementExecutor(workspace_root=root, provider=provider, sandbox_mode=sandbox)
 
     verify_fn = None
     if verify_cmd:
         cmd_parts = verify_cmd.split()
-        verify_fn = lambda: ImplementExecutor.run_shell_check(cmd_parts, root)
+        verify_fn = lambda: ImplementExecutor.run_shell_check(cmd_parts, root, sandbox_mode=sandbox)
 
     console.print(f"[bold cyan]▶ Generating Essential Triad QA tests{f' for {active_slug}' if active_slug else ''}...[/bold cyan]")
     result = executor.run_loop(tasks_markdown=qa_prompt, system_instructions=system_instructions, verify_fn=verify_fn, dry_run=dry_run)
@@ -813,6 +815,7 @@ def quick(
     directive: str = typer.Argument(..., help="Small bug fix or single-turn feature directive"),
     verify_cmd: Optional[str] = typer.Option(None, "--verify-cmd", help="Optional test command (e.g. 'pytest')"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview unified diffs without modifying files"),
+    sandbox: str = typer.Option("host", "--sandbox", help="Execution sandbox: host, docker, bubblewrap"),
 ):
     """Fast-track mode: runs targeted edit + Essential Triad test + Constitution check in one command."""
     root = find_workspace_root()
@@ -826,9 +829,9 @@ def quick(
     brownfield_ctx = registry.build_brownfield_context()
     system_instructions = _load_constitution_text(root) + skills_prompt + ("\n\n" + brownfield_ctx if brownfield_ctx else "")
 
-    provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region)
-    executor = ImplementExecutor(workspace_root=root, provider=provider)
-    verify_fn = (lambda: ImplementExecutor.run_shell_check(verify_cmd.split(), root)) if verify_cmd else None
+    provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region, tier="fast")
+    executor = ImplementExecutor(workspace_root=root, provider=provider, sandbox_mode=sandbox)
+    verify_fn = (lambda: ImplementExecutor.run_shell_check(verify_cmd.split(), root, sandbox_mode=sandbox)) if verify_cmd else None
 
     quick_tasks = (
         f"Fast-Track Task: {directive}\n"
@@ -965,6 +968,7 @@ def characterize(
     target: str = typer.Argument(..., help="Target legacy module, endpoint, or file path to characterize"),
     verify_cmd: Optional[str] = typer.Option(None, "--verify-cmd", help="Optional test command (e.g. 'pytest')"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview unified diffs without writing"),
+    sandbox: str = typer.Option("host", "--sandbox", help="Execution sandbox: host, docker, bubblewrap"),
 ):
     """Generates golden-master characterization tests before refactoring legacy code."""
     root = find_workspace_root()
@@ -974,9 +978,9 @@ def characterize(
     skills_ctx = SkillsLoader(mgr).assemble_skills_context(["test-triad-generator", "contract-test-pact-author"])
     brownfield_ctx = registry.build_brownfield_context()
 
-    provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region)
-    executor = ImplementExecutor(workspace_root=root, provider=provider)
-    verify_fn = (lambda: ImplementExecutor.run_shell_check(verify_cmd.split(), root)) if verify_cmd else None
+    provider = LLMSwitchboard.get_provider(cfg.llm_provider, gemini_model=cfg.gemini_model, bedrock_model=cfg.bedrock_model, aws_region=cfg.aws_region, tier="fast")
+    executor = ImplementExecutor(workspace_root=root, provider=provider, sandbox_mode=sandbox)
+    verify_fn = (lambda: ImplementExecutor.run_shell_check(verify_cmd.split(), root, sandbox_mode=sandbox)) if verify_cmd else None
 
     prompt = (
         f"Generate characterization tests in `tests/` capturing the current production behavior of `{target}` "
