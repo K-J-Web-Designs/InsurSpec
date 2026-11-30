@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from enum import Enum
 from pathlib import Path
 from typing import Optional, Any
@@ -35,6 +36,7 @@ class PhaseStateMachine:
     def __init__(self, workspace_root: Path):
         self.workspace_root = workspace_root
         self.state_file = workspace_root / ".insur-spec" / "state.json"
+        self.events_file = workspace_root / ".insur-spec" / "events.jsonl"
         self._state = self._load()
 
     @property
@@ -59,11 +61,39 @@ class PhaseStateMachine:
         with open(self.state_file, "w", encoding="utf-8") as f:
             json.dump(self._state.model_dump(), f, indent=2)
 
+    def emit_event(self, event_type: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Appends an immutable session event to .insur-spec/events.jsonl."""
+        self.events_file.parent.mkdir(parents=True, exist_ok=True)
+        existing = self.get_events()
+        event = {
+            "seq": len(existing) + 1,
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "event_type": event_type,
+            "payload": payload or {},
+        }
+        with open(self.events_file, "a", encoding="utf-8") as f:
+            f.write(json.dumps(event) + "\n")
+        return event
+
+    def get_events(self, after_seq: int = 0) -> list[dict[str, Any]]:
+        if not self.events_file.is_file():
+            return []
+        events: list[dict[str, Any]] = []
+        for line in self.events_file.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            if item.get("seq", 0) > after_seq:
+                events.append(item)
+        return events
+
     def transition(self, next_phase: LifecyclePhase, details: Optional[dict[str, Any]] = None) -> None:
-        self._state.phase_history.append({
+        entry = {
             "from_phase": self._state.current_phase.value,
             "to_phase": next_phase.value,
             "details": details or {},
-        })
+        }
+        self._state.phase_history.append(entry)
         self._state.current_phase = next_phase
         self.save()
+        self.emit_event("phase_transition", entry)

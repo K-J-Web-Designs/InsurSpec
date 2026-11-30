@@ -1,0 +1,22 @@
+name: InsurSpec CI & Harness Evals
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install InsurSpec
+        run: pip install -e ".[all]"
+      - name: Run Unit & Integration Tests
+        run: pytest tests/ -v
+      - name: Run 25-Case VCR Harness Eval (pass^3)
+        run: python -m evals.harness_eval --trials 3 --mode vcr

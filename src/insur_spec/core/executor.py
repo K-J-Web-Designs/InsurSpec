@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -10,6 +11,7 @@ from pydantic import BaseModel, Field
 from ..llm.base import EnterpriseProviderInterface
 from .circuit_breaker import CircuitBreaker, IncidentReport
 from .constitution_checker import ConstitutionGatekeeper
+from .telemetry import TelemetryTracer
 
 
 FILE_BLOCK_PATTERN = re.compile(
@@ -33,18 +35,31 @@ class ExecutionResult(BaseModel):
 
 
 class ImplementExecutor:
-    """Executes spec-driven implementation turns guarded by the Constitution and 5-Strike Circuit Breaker."""
+    """Executes spec-driven implementation turns guarded by the Constitution, Sandbox, and 5-Strike Breaker."""
+
+    SECRET_ENV_KEYS = (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GITHUB_PERSONAL_ACCESS_TOKEN",
+        "INSURSPEC_SIGNING_KEY",
+    )
 
     def __init__(
         self,
         workspace_root: Path,
         provider: EnterpriseProviderInterface,
         max_strikes: int = CircuitBreaker.MAX_STRIKES,
+        sandbox_mode: str = "host",
     ):
         self.workspace_root = workspace_root.resolve()
         self.provider = provider
         self.gatekeeper = ConstitutionGatekeeper(self.workspace_root)
         self.breaker = CircuitBreaker(max_strikes=max_strikes)
+        self.tracer = TelemetryTracer(self.workspace_root)
+        self.sandbox_mode = sandbox_mode
 
     def _safe_resolve(self, rel_path: str) -> Optional[Path]:
         cleaned = rel_path.strip().lstrip("/\\")
@@ -123,6 +138,18 @@ class ImplementExecutor:
 
         return written, errors, diffs
 
+    def _offload_large_log(self, attempt: int, raw_log: str) -> str:
+        """Offloads large logs (>100 lines) to .insur-spec/logs/ and returns a bounded pointer."""
+        lines = raw_log.strip().splitlines()
+        if len(lines) <= CircuitBreaker.MAX_LOG_LINES:
+            return raw_log
+        log_dir = self.workspace_root / ".insur-spec" / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / f"attempt_{attempt}.log"
+        log_file.write_text(raw_log, encoding="utf-8")
+        preview = CircuitBreaker.truncate_log(raw_log)
+        return f"{preview}\n\n[Full log offloaded to .insur-spec/logs/attempt_{attempt}.log]"
+
     def run_loop(
         self,
         tasks_markdown: str,
@@ -135,83 +162,126 @@ class ImplementExecutor:
         all_diffs: list[str] = []
         feedback = ""
 
-        for attempt in range(1, self.breaker.max_strikes + 1):
-            prompt = (
-                "Implement the following tasks strictly according to the Governing Constitution and active skills.\n"
-                "For new files use:\n"
-                "<<<FILE: relative/path/to/file.py>>>\n<complete file content>\n<<<END FILE>>>\n"
-                "For targeted edits to existing files use:\n"
-                "<<<EDIT: relative/path/to/file.py>>>\n<<<SEARCH>>>\n<exact lines>\n<<<REPLACE>>>\n<updated lines>\n<<<END EDIT>>>\n\n"
-                f"## Tasks\n{tasks_markdown}\n"
-            )
-            if feedback:
-                prompt += f"\n## Previous Attempt Failure (Fix Required)\n{feedback}\n"
+        with self.tracer.span("invoke_agent", {"dry_run": dry_run, "sandbox_mode": self.sandbox_mode}) as span_attrs:
+            for attempt in range(1, self.breaker.max_strikes + 1):
+                prompt = (
+                    "Implement the following tasks strictly according to the Governing Constitution and active skills.\n"
+                    "For new files use:\n"
+                    "<<<FILE: relative/path/to/file.py>>>\n<complete file content>\n<<<END FILE>>>\n"
+                    "For targeted edits to existing files use:\n"
+                    "<<<EDIT: relative/path/to/file.py>>>\n<<<SEARCH>>>\n<exact lines>\n<<<REPLACE>>>\n<updated lines>\n<<<END EDIT>>>\n\n"
+                    f"## Tasks\n{tasks_markdown}\n"
+                )
+                if feedback:
+                    prompt += f"\n## Previous Attempt Failure (Fix Required)\n{feedback}\n"
 
-            llm_response = self.provider.generate(
-                prompt=prompt,
-                system_instructions=system_instructions,
-            )
-
-            written, write_errors, diffs = self.apply_file_blocks(llm_response, dry_run=dry_run)
-            files_written.extend(w for w in written if w not in files_written)
-            all_diffs.extend(diffs)
-
-            if write_errors:
-                err_msg = "\n".join(write_errors)
-                incident = self.breaker.record_failure(err_msg, remedy_attempted=f"LLM synthesis attempt {attempt}")
-                if incident.tripped:
-                    return ExecutionResult(
-                        success=False,
-                        files_written=files_written,
-                        diffs=all_diffs,
-                        attempts=attempt,
-                        incident=incident,
-                        message="5-Strike Circuit Breaker tripped due to repeated Constitutional/write violations.",
+                with self.tracer.span("chat", {"attempt": attempt}):
+                    llm_response = self.provider.generate(
+                        prompt=prompt,
+                        system_instructions=system_instructions,
                     )
-                feedback = incident.last_error_sample
-                continue
 
-            if verify_fn is not None and not dry_run:
-                ok, verify_output = verify_fn()
-                if not ok:
-                    incident = self.breaker.record_failure(verify_output, remedy_attempted=f"Verification attempt {attempt}")
+                with self.tracer.span("execute_tool", {"tool": "apply_file_blocks", "attempt": attempt}):
+                    written, write_errors, diffs = self.apply_file_blocks(llm_response, dry_run=dry_run)
+                files_written.extend(w for w in written if w not in files_written)
+                all_diffs.extend(diffs)
+
+                if not dry_run and written:
+                    loop_incident = self.breaker.record_file_edits(written)
+                    if loop_incident is not None:
+                        span_attrs["attempts"] = attempt
+                        return ExecutionResult(
+                            success=False,
+                            files_written=files_written,
+                            diffs=all_diffs,
+                            attempts=attempt,
+                            incident=loop_incident,
+                            message="Per-file edit loop detector tripped.",
+                        )
+
+                if write_errors:
+                    err_msg = "\n".join(write_errors)
+                    incident = self.breaker.record_failure(err_msg, remedy_attempted=f"LLM synthesis attempt {attempt}")
                     if incident.tripped:
+                        span_attrs["attempts"] = attempt
                         return ExecutionResult(
                             success=False,
                             files_written=files_written,
                             diffs=all_diffs,
                             attempts=attempt,
                             incident=incident,
-                            message="5-Strike Circuit Breaker tripped during verification.",
+                            message="5-Strike Circuit Breaker tripped due to repeated Constitutional/write violations.",
                         )
                     feedback = incident.last_error_sample
                     continue
 
-            self.breaker.record_success()
-            mode_note = " (dry-run preview)" if dry_run else ""
+                if verify_fn is not None and not dry_run:
+                    with self.tracer.span("execute_tool", {"tool": "verify_fn", "attempt": attempt}):
+                        ok, verify_output = verify_fn()
+                    if not ok:
+                        bounded = self._offload_large_log(attempt, verify_output)
+                        incident = self.breaker.record_failure(bounded, remedy_attempted=f"Verification attempt {attempt}")
+                        if incident.tripped:
+                            span_attrs["attempts"] = attempt
+                            return ExecutionResult(
+                                success=False,
+                                files_written=files_written,
+                                diffs=all_diffs,
+                                attempts=attempt,
+                                incident=incident,
+                                message="5-Strike Circuit Breaker tripped during verification.",
+                            )
+                        feedback = incident.last_error_sample
+                        continue
+
+                self.breaker.record_success()
+                span_attrs["attempts"] = attempt
+                mode_note = " (dry-run preview)" if dry_run else ""
+                return ExecutionResult(
+                    success=True,
+                    files_written=files_written,
+                    diffs=all_diffs,
+                    attempts=attempt,
+                    message=f"Implementation verified in {attempt} attempt(s){mode_note}.",
+                )
+
+            span_attrs["attempts"] = self.breaker.max_strikes
             return ExecutionResult(
-                success=True,
+                success=False,
                 files_written=files_written,
                 diffs=all_diffs,
-                attempts=attempt,
-                message=f"Implementation verified in {attempt} attempt(s){mode_note}.",
+                attempts=self.breaker.max_strikes,
+                message="Max attempts exhausted.",
             )
 
-        return ExecutionResult(
-            success=False,
-            files_written=files_written,
-            diffs=all_diffs,
-            attempts=self.breaker.max_strikes,
-            message="Max attempts exhausted.",
-        )
+    @classmethod
+    def sanitized_env(cls) -> dict[str, str]:
+        """Returns a copy of os.environ with sensitive API/signing secrets stripped."""
+        return {k: v for k, v in os.environ.items() if k not in cls.SECRET_ENV_KEYS}
 
-    @staticmethod
-    def run_shell_check(command: list[str], cwd: Path) -> tuple[bool, str]:
-        """Executes a verification command (e.g. pytest) and returns (passed, output)."""
+    @classmethod
+    def build_sandboxed_command(cls, command: list[str], cwd: Path, sandbox_mode: str = "host") -> list[str]:
+        if sandbox_mode == "docker":
+            return [
+                "docker", "run", "--rm", "--network=none", "--memory=512m", "--cpus=1",
+                "-v", f"{cwd}:/workspace", "-w", "/workspace", "python:3.11-slim", *command,
+            ]
+        if sandbox_mode == "bubblewrap":
+            return [
+                "bwrap", "--ro-bind", "/", "/", "--bind", str(cwd), str(cwd),
+                "--unshare-net", "--die-with-parent", *command,
+            ]
+        return command
+
+    @classmethod
+    def run_shell_check(cls, command: list[str], cwd: Path, sandbox_mode: str = "host") -> tuple[bool, str]:
+        """Executes a verification command with secret-stripped env and optional container/OS sandbox."""
+        final_cmd = cls.build_sandboxed_command(command, cwd, sandbox_mode=sandbox_mode)
         try:
             proc = subprocess.run(
-                command,
+                final_cmd,
                 cwd=str(cwd),
+                env=cls.sanitized_env(),
                 capture_output=True,
                 text=True,
                 timeout=120,
