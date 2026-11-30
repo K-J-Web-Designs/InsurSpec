@@ -66,3 +66,44 @@ def test_vcr_eval_suite_25_cases_pass_pow_3():
     assert summary["total_cases"] == 25
     assert summary["all_cases_pass_pow_k"] is True
     assert summary["mean_pass_pow_k"] == 1.0
+
+
+def test_workflow_skill_io_tracing_and_cli_trace(tmp_path: Path, monkeypatch):
+    from typer.testing import CliRunner
+    from insur_spec.cli import app
+    from insur_spec.llm.base import EnterpriseProviderInterface
+
+    class _StubProvider(EnterpriseProviderInterface):
+        def generate(self, prompt: str, system_instructions: str = "", temperature: float = 0.2, max_output_tokens: int = 4096) -> str:
+            return "<<<FILE: src/demo.py>>>\ndef ok():\n    return 1\n<<<END FILE>>>"
+
+        async def stream_generate(self, prompt: str, system_instructions: str = "", temperature: float = 0.2, max_output_tokens: int = 4096):
+            yield ""
+
+    assert "[REDACTED]" in TelemetryTracer.preview("token=supersecret AKIA1234567890ABCDEF")
+
+    ex = ImplementExecutor(tmp_path, _StubProvider())
+    res = ex.run_loop(
+        tasks_markdown="Implement FNOL handler",
+        system_instructions="const",
+        active_skills=["fnol-claims-intake", "phi-pii-token-masker"],
+        workflow_name="implement",
+    )
+    assert res.success is True
+
+    spans = TelemetryTracer(tmp_path).read_spans()
+    invoke = [s for s in spans if s["name"] == "invoke_agent"][0]
+    assert invoke["attributes"]["insur_spec.workflow"] == "implement"
+    assert invoke["attributes"]["insur_spec.skills"] == ["fnol-claims-intake", "phi-pii-token-masker"]
+    assert "Implement FNOL handler" in invoke["attributes"]["insur_spec.input"]
+    assert "src/demo.py" in invoke["attributes"]["insur_spec.output"]
+
+    chat = [s for s in spans if s["name"] == "chat"][0]
+    assert "gen_ai.prompt.preview" in chat["attributes"]
+    assert "gen_ai.completion.preview" in chat["attributes"]
+
+    (tmp_path / ".insur-spec").mkdir(exist_ok=True)
+    monkeypatch.chdir(tmp_path)
+    cli_res = CliRunner().invoke(app, ["trace", "--json"])
+    assert cli_res.exit_code == 0
+    assert "fnol-claims-intake" in cli_res.stdout

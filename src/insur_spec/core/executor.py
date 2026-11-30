@@ -156,13 +156,22 @@ class ImplementExecutor:
         system_instructions: str,
         verify_fn: Optional[Callable[[], tuple[bool, str]]] = None,
         dry_run: bool = False,
+        active_skills: Optional[list[str]] = None,
+        workflow_name: str = "implement",
     ) -> ExecutionResult:
         """Runs up to max_strikes implementation + verification turns."""
         files_written: list[str] = []
         all_diffs: list[str] = []
         feedback = ""
 
-        with self.tracer.span("invoke_agent", {"dry_run": dry_run, "sandbox_mode": self.sandbox_mode}) as span_attrs:
+        span_meta = {
+            "dry_run": dry_run,
+            "sandbox_mode": self.sandbox_mode,
+            "insur_spec.workflow": workflow_name,
+            "insur_spec.skills": list(active_skills or []),
+            "insur_spec.input": TelemetryTracer.preview(tasks_markdown),
+        }
+        with self.tracer.span("invoke_agent", span_meta) as span_attrs:
             for attempt in range(1, self.breaker.max_strikes + 1):
                 prompt = (
                     "Implement the following tasks strictly according to the Governing Constitution and active skills.\n"
@@ -175,14 +184,26 @@ class ImplementExecutor:
                 if feedback:
                     prompt += f"\n## Previous Attempt Failure (Fix Required)\n{feedback}\n"
 
-                with self.tracer.span("chat", {"attempt": attempt}):
+                with self.tracer.span(
+                    "chat",
+                    {
+                        "attempt": attempt,
+                        "insur_spec.workflow": workflow_name,
+                        "insur_spec.skills": list(active_skills or []),
+                        "gen_ai.prompt.preview": TelemetryTracer.preview(prompt),
+                    },
+                ) as chat_attrs:
                     llm_response = self.provider.generate(
                         prompt=prompt,
                         system_instructions=system_instructions,
                     )
+                    chat_attrs["gen_ai.completion.preview"] = TelemetryTracer.preview(llm_response)
 
-                with self.tracer.span("execute_tool", {"tool": "apply_file_blocks", "attempt": attempt}):
+                with self.tracer.span("execute_tool", {"tool": "apply_file_blocks", "attempt": attempt}) as apply_attrs:
                     written, write_errors, diffs = self.apply_file_blocks(llm_response, dry_run=dry_run)
+                    apply_attrs["files_written"] = written
+                    apply_attrs["write_errors"] = write_errors
+                    apply_attrs["diff_count"] = len(diffs)
                 files_written.extend(w for w in written if w not in files_written)
                 all_diffs.extend(diffs)
 
@@ -190,6 +211,7 @@ class ImplementExecutor:
                     loop_incident = self.breaker.record_file_edits(written)
                     if loop_incident is not None:
                         span_attrs["attempts"] = attempt
+                        span_attrs["insur_spec.output"] = "Per-file edit loop detector tripped."
                         return ExecutionResult(
                             success=False,
                             files_written=files_written,
@@ -204,6 +226,7 @@ class ImplementExecutor:
                     incident = self.breaker.record_failure(err_msg, remedy_attempted=f"LLM synthesis attempt {attempt}")
                     if incident.tripped:
                         span_attrs["attempts"] = attempt
+                        span_attrs["insur_spec.output"] = "5-Strike Circuit Breaker tripped due to repeated Constitutional/write violations."
                         return ExecutionResult(
                             success=False,
                             files_written=files_written,
@@ -216,13 +239,16 @@ class ImplementExecutor:
                     continue
 
                 if verify_fn is not None and not dry_run:
-                    with self.tracer.span("execute_tool", {"tool": "verify_fn", "attempt": attempt}):
+                    with self.tracer.span("execute_tool", {"tool": "verify_fn", "attempt": attempt}) as verify_attrs:
                         ok, verify_output = verify_fn()
+                        verify_attrs["verify_ok"] = ok
+                        verify_attrs["verify_output"] = TelemetryTracer.preview(verify_output)
                     if not ok:
                         bounded = self._offload_large_log(attempt, verify_output)
                         incident = self.breaker.record_failure(bounded, remedy_attempted=f"Verification attempt {attempt}")
                         if incident.tripped:
                             span_attrs["attempts"] = attempt
+                            span_attrs["insur_spec.output"] = "5-Strike Circuit Breaker tripped during verification."
                             return ExecutionResult(
                                 success=False,
                                 files_written=files_written,
@@ -237,15 +263,18 @@ class ImplementExecutor:
                 self.breaker.record_success()
                 span_attrs["attempts"] = attempt
                 mode_note = " (dry-run preview)" if dry_run else ""
+                msg = f"Implementation verified in {attempt} attempt(s){mode_note}."
+                span_attrs["insur_spec.output"] = f"files={files_written}, {msg}"
                 return ExecutionResult(
                     success=True,
                     files_written=files_written,
                     diffs=all_diffs,
                     attempts=attempt,
-                    message=f"Implementation verified in {attempt} attempt(s){mode_note}.",
+                    message=msg,
                 )
 
             span_attrs["attempts"] = self.breaker.max_strikes
+            span_attrs["insur_spec.output"] = "Max attempts exhausted."
             return ExecutionResult(
                 success=False,
                 files_written=files_written,
